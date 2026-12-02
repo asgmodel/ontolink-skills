@@ -1,0 +1,58 @@
+{
+  "formatVersion": 4,
+  "id": "task-id",
+  "type": "Task",
+  "uri": "urn:ontolink:project:project-id/task-id",
+  "revision": 0,
+  "updatedAt": "<generated UTC ISO-8601 timestamp>",
+  "properties": {
+    "title": "Describe the work",
+    "status": "TODO",
+    "owner": "coordinator",
+    "phase": "urn:ontolink:build",
+    "requiredKind": "implementation"
+  },
+  "relationships": {
+    "belongsTo": [
+      "urn:ontolink:project:project-id"
+    ],
+    "dependsOn": []
+  },
+  "actors": [],
+  "artifacts": [],
+  "assessments": [],
+  "blockers": [],
+  "communication": [],
+  "contracts": [],
+  "decisions": [],
+  "evidence": [],
+  "files": [],
+  "proofs": [],
+  "recommendations": [],
+  "requirements": [],
+  "risks": [],
+  "testResults": [],
+  "warnings": [],
+  "inputs": [],
+  "outputs": [],
+  "steps": [],
+  "reports": [],
+  "confidence": [],
+  "likelihood": [],
+  "timestamps": {},
+  "lastUpdate": "",
+  "description": {
+    "context": "Why this work matters and the relevant system background.",
+    "problem": "Describe the behavior or defect to address.",
+    "objective": "Define the desired verified outcome.",
+    "scope": "Specify what is in scope and what is out of scope.",
+    "approach": "Suggested implementation strategy, when known.",
+    "acceptanceCriteria": [
+      "State observable, testable requirements."
+    ],
+    "constraints": [
+      "Record real constraints without duplicating OWL relationships."
+    ],
+    "notes": "Optional technical details and edge cases."
+  }
+}

@@ -4,8 +4,8 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from rdflib import Graph
-from rdflib.compare import isomorphic
 from pyshacl import validate
 
 root = Path(__file__).resolve().parents[1]
@@ -40,14 +40,28 @@ for file in core.rglob('*.md'):
         target = (file.parent / value.split('#')[0]).resolve()
         assert target.is_relative_to(core.resolve()) and target.is_file(), (file, value)
 owl = Graph().parse(core / 'assets/ontolink.owl', format='xml')
-ttl = Graph().parse(core / 'assets/ontolink.ttl', format='turtle')
-assert isomorphic(owl, ttl), 'Ontology mirror differs'
 state = Graph().parse(core / 'assets/examples/project.owl', format='xml')
 conforms, _, report = validate(state, shacl_graph=Graph().parse(core / 'assets/shapes.ttl', format='turtle'), ont_graph=owl, inference='none')
 if not conforms:
     raise SystemExit(report)
 subprocess.run([sys.executable, str(core / 'scripts/mediator.py'), 'validate', '--state', str(core / 'assets/examples/project.owl')], check=True)
-for script in [core / 'scripts/test_mediator.py', core / 'scripts/test_project_intelligence.py', root / 'scripts/test_project_rules.py', core / 'scripts/test_project_setup.py']:
+from importlib.util import spec_from_file_location, module_from_spec
+spec = spec_from_file_location('ontolink_task_contract', core / 'scripts/task_contract.py')
+task_contract = module_from_spec(spec); spec.loader.exec_module(task_contract)
+model = task_contract.template()
+assert model['formatVersion'] == task_contract.FORMAT_VERSION == 4
+assert {k for k in model if k in task_contract.TASK_DETAILS} == task_contract.TASK_DETAILS
+assert all(model[k] == [] for k in task_contract.LIST_SECTIONS)
+for script in [core / 'scripts/test_mediator.py', core / 'scripts/test_improvements.py', core / 'scripts/test_project_intelligence.py', root / 'scripts/test_project_rules.py', core / 'scripts/test_project_setup.py']:
     subprocess.run([sys.executable, str(script)], check=True)
 subprocess.run([sys.executable, str(root / 'scripts/generate_sitemap.py'), '--check'], check=True)
-print(f'PASS: one complete package, seven nested phases, self-contained references, {len(owl)} ontology triples, equivalent Turtle, SHACL, and runtime/setup regression suites')
+# Smoke-test the format benchmark without writing generated files to the repository.
+with tempfile.TemporaryDirectory(prefix='ontolink-formats-') as temp:
+    subprocess.run([sys.executable, str(root / 'scripts/benchmark_storage_formats.py'),
+                    '--out', temp, '--repeats', '3'], check=True, stdout=subprocess.DEVNULL)
+    rows = json.loads((Path(temp) / 'results.json').read_text())['results']
+    assert len(rows) == 12 and all(item['exact_fact_match'] for item in rows)
+    assert all(len({item['work_order_sha256'] for item in rows
+                    if item['scenario'] == scenario}) == 1
+               for scenario in {item['scenario'] for item in rows})
+print(f'PASS: one complete package, seven nested phases, self-contained references, {len(owl)} ontology triples, SHACL, and runtime/setup regression suites')

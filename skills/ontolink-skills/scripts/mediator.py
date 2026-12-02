@@ -8,10 +8,12 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
 import tempfile
 from datetime import datetime, timezone
 from xml.etree.ElementTree import ParseError
 from rdf_store import Store, O, TYPE
+from task_contract import FORMAT_VERSION, TASK_DETAILS, LIST_SECTIONS, validate_sections
 
 ROOT = Path(__file__).resolve().parents[1]
 ONTOLOGY = ROOT / 'assets' / 'ontolink.owl'
@@ -21,6 +23,40 @@ RESOURCES = {'dependsOn', 'usesArtifact', 'affects', 'supports', 'assesses', 'de
 LISTS = RESOURCES | {'requiredKind'}
 LITERALS = {'title', 'owner', 'role', 'status', 'kind', 'path', 'contentHash', 'proofPath', 'proofHash', 'targetHash', 'outcome', 'summary', 'severity', 'rationale', 'method', 'value', 'calibrated', 'eventScope', 'timeHorizon', 'messageStatus', 'externalReference', 'weight', 'createdAt', 'blocking', 'action', 'basis'}
 HASH = re.compile(r'^[a-f0-9]{64}$')
+
+
+class LockedError(FileExistsError):
+    """Another writer holds the state lock (or a crashed writer left it behind)."""
+
+
+def lock_owner(lock):
+    try:
+        info = json.loads(Path(lock).read_text(encoding='utf-8'))
+        return info if isinstance(info, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def acquire_lock(lock):
+    """Create ``lock`` exclusively and record who owns it."""
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        info = lock_owner(lock)
+        owner = (f"pid {info.get('pid')} on {info.get('host')} since {info.get('createdAt')}"
+                 if info.get('pid') else 'unknown owner')
+        raise LockedError(f'State is locked by another OntoLink writer ({owner}): {lock}. '
+                          'Wait for it to finish. If no OntoLink command is running, '
+                          'release it with: .rule/ontolink.py unlock') from None
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        json.dump({'pid': os.getpid(), 'host': socket.gethostname(), 'createdAt': stamp()}, stream)
+
+
+def dumps(data, pretty=False):
+    """Compact JSON by default: agents pay for every whitespace byte."""
+    if pretty:
+        return json.dumps(data, ensure_ascii=False, indent=2)
+    return json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
 
 def sha(path):
@@ -41,6 +77,15 @@ def local_path(root, value):
 
 
 def phases(ontology):
+    cached = getattr(ontology, '_ontolink_phases', None)
+    if cached is not None and cached[0] == ontology.version:
+        return [dict(item) for item in cached[1]]
+    result = _phases(ontology)
+    ontology._ontolink_phases = (ontology.version, [dict(item) for item in result])
+    return result
+
+
+def _phases(ontology):
     result = []
     for node in ontology.typed('Phase'):
         route = ontology.one(node, O + 'routesTo')
@@ -89,13 +134,20 @@ def evidence_valid(graph, evidence, root):
         return False
 
 
+LINKS = (O + 'dependsOn', O + 'usesArtifact', O + 'derivedFrom')
+
+
 def reachable(graph, seeds):
-    found = set(seeds)
-    while True:
-        more = {s for s, p, v, r in graph.triples if r and p in {O + 'dependsOn', O + 'usesArtifact', O + 'derivedFrom'} and v in found}
-        if more <= found:
-            return found
-        found |= more
+    """Seeds plus every node that depends on them, directly or transitively."""
+    found, pending = set(seeds), list(seeds)
+    while pending:
+        node = pending.pop()
+        for predicate in LINKS:
+            for subject in graph.referrers(predicate, node):
+                if subject not in found:
+                    found.add(subject)
+                    pending.append(subject)
+    return found
 
 
 def active_blocks(graph, task):
@@ -124,7 +176,101 @@ def task_gate(graph, task, root):
     return errors
 
 
-def validate(graph, root, ontology):
+# Task detail lives in one file; the graph stores a small routing projection.
+TASK_LIMIT = 8
+
+
+def task_document(graph, node, revision, previous=None, detail=None):
+    """Build one compact JSON record with each relationship represented once."""
+    properties, relationships = {}, {}
+    for subject, predicate, value, resource in sorted(graph.about(node)):
+        if predicate == TYPE:
+            continue
+        key = predicate.removeprefix(O)
+        if key in {'taskRecord', 'taskRecordHash', 'updatedAt', 'createdAt'}:
+            continue
+        if resource and key != 'phase':
+            relationships.setdefault(key, []).append(value)
+        else:
+            properties.setdefault(key, []).append(value)
+    properties = {key: (values[0] if len(values) == 1 else values)
+                  for key, values in sorted(properties.items())}
+    relationships = {key: sorted(set(values))
+                     for key, values in sorted(relationships.items())}
+    payload = {'formatVersion': FORMAT_VERSION, 'id': short(node), 'type': 'Task',
+               'uri': node, 'revision': revision, 'updatedAt': stamp(),
+               'properties': properties, 'relationships': relationships}
+    for key in sorted(TASK_DETAILS):
+        value = (detail or {}).get(key, (previous or {}).get(key))
+        if value is None or value == [] or value == {} or value == '':
+            continue
+        if key in LIST_SECTIONS:
+            if not isinstance(value, list):
+                raise ValueError('Task detail must be an array: ' + key)
+            unique = {}
+            for item in value:
+                token = json.dumps(item, sort_keys=True, ensure_ascii=False)
+                unique[token] = item
+            value = list(unique.values())
+        payload[key] = value
+    validate_sections(payload)
+    return payload
+
+
+def task_path(root, node):
+    name = short(node)
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,79}', name):
+        raise ValueError('Invalid task record ID')
+    folder = root / '.ontolink' / 'tasks'
+    target = folder / (name + '.json')
+    if folder.is_symlink() or target.is_symlink():
+        raise ValueError('Task record symlinks are unsupported')
+    return target
+
+
+def save_task_document(graph, node, root, revision, detail=None):
+    path = task_path(root, node)
+    old = json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
+    if old is not None and (old.get('id') != short(node) or old.get('type') != 'Task'):
+        raise ValueError('Existing task JSON identity conflicts with graph')
+    document = task_document(graph, node, revision, old, detail)
+    content = (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode('utf-8')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.task-', suffix='.json', delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    graph.set(node, O + 'taskRecord', '.ontolink/tasks/' + short(node) + '.json')
+    graph.set(node, O + 'taskRecordHash', hashlib.sha256(content).hexdigest())
+    # updatedAt is stored in the task JSON; do not duplicate it in the graph.
+    graph.remove(node, O + 'updatedAt')
+
+
+def project_scale(root):
+    """Choose task scaffolding from the real source footprint."""
+    # Agent/tooling folders (installed skills, rules) are not application source.
+    excluded = {'.git', '.ontolink', '.agents', '.claude', '.codex', '.gemini', '.cursor',
+                '.windsurf', '.rule', 'node_modules', '.venv', 'venv', '__pycache__',
+                'dist', 'build', 'bin', 'obj'}
+    count = 0
+    for path in root.rglob('*'):
+        if set(path.relative_to(root).parts) & excluded or not path.is_file():
+            continue
+        count += 1
+        if count > 200:
+            break
+    scale = 'small' if count <= 25 else 'medium' if count <= 200 else 'large'
+    return {'scale': scale, 'sourceFilesInspected': count,
+            'strategy': '1 starter task' if scale == 'small' else
+                        '3 starter tasks' if scale == 'medium' else '7 phase tasks'}
+
+
+def validate(graph, root, ontology, check_task_records=True):
     p = project(graph)
     revision = int(graph.one(p, O + 'revision'))
     if revision < 0:
@@ -144,7 +290,38 @@ def validate(graph, root, ontology):
             raise ValueError('Unsupported state predicate')
     phase_map = {item['id']: item for item in phases(ontology)}
     phase_ids = set(phase_map)
+    # Lowest phase order that still has an unfinished task (computed once, not per task).
+    open_orders = [phase_map[graph.one(t, O + 'phase')]['order'] for t in graph.typed('Task')
+                   if graph.one(t, O + 'phase') in phase_map and graph.one(t, O + 'status') != 'DONE']
+    first_open = min(open_orders, default=None)
     for task in graph.typed('Task'):
+        record = graph.one(task, O + 'taskRecord')
+        if check_task_records and record is not None:
+            expected = '.ontolink/tasks/' + short(task) + '.json'
+            if record != expected or not HASH.fullmatch(graph.one(task, O + 'taskRecordHash', '')):
+                raise ValueError('Task JSON reference or hash is invalid')
+            path = task_path(root, task)
+            if not path.is_file() or sha(path) != graph.one(task, O + 'taskRecordHash'):
+                raise ValueError('Task JSON missing or changed: ' + short(task))
+            document = json.loads(path.read_text(encoding='utf-8'))
+            if document.get('id') != short(task) or document.get('uri') != task:
+                raise ValueError('Task JSON identity mismatch')
+            relations = document.get('relationships', {})
+            props = document.get('properties', {})
+            legacy_v2 = document.get('formatVersion') == 2
+            if set(relations) & set(props) and not legacy_v2:
+                raise ValueError('Duplicate task relations across JSON sections')
+            validate_sections(document)
+            for key, values in relations.items():
+                if not isinstance(values, list) or len(values) != len(set(values)):
+                    raise ValueError('Repeated task relation: ' + key)
+                if sorted(values) != sorted(graph.values(task, O + key)):
+                    raise ValueError('Task JSON graph relation mismatch: ' + key)
+            for key in ('status', 'title', 'phase', 'owner'):
+                actual = graph.one(task, O + key)
+                if key in props and props[key] != actual:
+                    if not (legacy_v2 and props[key] == [actual]):
+                        raise ValueError('Task JSON graph property mismatch: ' + key)
         if graph.one(task, O + 'status') not in STATUSES or graph.one(task, O + 'phase') not in phase_ids:
             raise ValueError('Invalid task status or phase')
         if not graph.one(task, O + 'owner') or not graph.one(task, O + 'title') or not graph.values(task, O + 'requiredKind'):
@@ -153,29 +330,31 @@ def validate(graph, root, ontology):
         if phase_map[phase]['required_kind'] not in graph.values(task, O + 'requiredKind'):
             raise ValueError('Task cannot remove the ontology-required outcome kind')
         if graph.one(task, O + 'status') in {'READY', 'RUNNING', 'DONE'}:
-            for earlier in phases(ontology):
-                if earlier['order'] >= phase_map[phase]['order']:
-                    break
-                earlier_tasks = [t for t in graph.typed('Task') if graph.one(t, O + 'phase') == earlier['id']]
-                if not earlier_tasks or any(graph.one(t, O + 'status') != 'DONE' for t in earlier_tasks):
-                    raise ValueError('Earlier phase is incomplete: ' + earlier['id'])
+            if first_open is not None and first_open < phase_map[phase]['order']:
+                earlier = next(item['id'] for item in phases(ontology) if item['order'] == first_open)
+                raise ValueError('Earlier phase is incomplete: ' + earlier)
         weight = float(graph.one(task, O + 'weight', '1'))
         if not math.isfinite(weight) or weight <= 0:
             raise ValueError('Task weight must be finite and positive')
         if graph.one(task, O + 'status') == 'DONE' and task_gate(graph, task, root):
             raise ValueError('DONE task lacks current evidence or has unmet dependencies/blockers: ' + short(task))
+    # Iterative depth-first search: long dependency chains cannot hit Python's recursion limit.
     visited, pending = set(), set()
-    def visit(node):
-        if node in pending:
-            raise ValueError('Dependency cycle')
-        if node in visited:
-            return
-        pending.add(node)
-        for dep in graph.values(node, O + 'dependsOn') + graph.values(node, O + 'derivedFrom'):
-            visit(dep)
-        pending.remove(node); visited.add(node)
-    for node in graph.subjects():
-        visit(node)
+    for start in sorted(graph.subjects()):
+        if start in visited:
+            continue
+        stack = [(start, iter(graph.values(start, O + 'dependsOn') + graph.values(start, O + 'derivedFrom')))]
+        pending.add(start)
+        while stack:
+            node, children = stack[-1]
+            child = next(children, None)
+            if child is None:
+                stack.pop(); pending.discard(node); visited.add(node)
+            elif child in pending:
+                raise ValueError('Dependency cycle at ' + short(child))
+            elif child not in visited:
+                pending.add(child)
+                stack.append((child, iter(graph.values(child, O + 'dependsOn') + graph.values(child, O + 'derivedFrom'))))
     for artifact in graph.typed('Artifact'):
         if graph.one(artifact, O + 'status') not in {'CURRENT', 'STALE'}:
             raise ValueError('Artifact status must be CURRENT or STALE')
@@ -222,6 +401,9 @@ def validate(graph, root, ontology):
 
 def reconcile(graph, ontology):
     phase_order = {p['id']: p['order'] for p in phases(ontology)}
+    # Status changes below never create or remove DONE, so this is computed once.
+    first_open = min((phase_order.get(graph.one(t, O + 'phase'), 999) for t in graph.typed('Task')
+                      if graph.one(t, O + 'status') != 'DONE'), default=None)
     for task in graph.typed('Task'):
         status = graph.one(task, O + 'status')
         if status == 'DONE':
@@ -231,7 +413,7 @@ def reconcile(graph, ontology):
         current_order = phase_order.get(graph.one(task, O + 'phase'))
         if current_order is None:
             raise ValueError('Unknown task phase')
-        unmet |= any(graph.one(t, O + 'status') != 'DONE' for t in graph.typed('Task') if phase_order.get(graph.one(t, O + 'phase'), 999) < current_order)
+        unmet |= first_open is not None and first_open < current_order
         if active_blocks(graph, task):
             graph.set(task, O + 'status', 'BLOCKED')
         elif unmet:
@@ -242,10 +424,10 @@ def reconcile(graph, ontology):
 
 def apply_record(graph, record, root, ontology):
     allowed = {'id', 'type', 'phase'} | LISTS | LITERALS
-    if not isinstance(record, dict) or set(record) - allowed or record.get('type') not in TYPES:
+    if not isinstance(record, dict) or record.get('type') not in TYPES - {'Event'} or set(record) - (allowed | (TASK_DETAILS if record.get('type') == 'Task' else set())):
         raise ValueError('Unknown record type or fields')
     node = identifier(graph, record.get('id'))
-    previous_triples = {t for t in graph.triples if t[0] == node}
+    previous_triples = graph.about(node)
     original_type = graph.values(node, TYPE)
     if original_type and original_type != [O + record['type']]:
         raise ValueError('Changing a node class is unsupported')
@@ -253,10 +435,10 @@ def apply_record(graph, record, root, ontology):
     graph.set(node, TYPE, O + record['type'], True)
     graph.set(node, O + 'belongsTo', project(graph), True)
     for key, value in record.items():
-        if key in {'id', 'type'}:
+        if key in {'id', 'type'} or key in TASK_DETAILS:
             continue
         predicate = O + key
-        graph.triples = {t for t in graph.triples if t[:2] != (node, predicate)}
+        graph.remove(node, predicate)
         if value is None:
             continue
         if key == 'phase':
@@ -279,7 +461,7 @@ def apply_record(graph, record, root, ontology):
         graph.add(node, O + 'createdAt', stamp())
     changed = bool(record['type'] == 'Artifact' and previous_hash and previous_hash != graph.one(node, O + 'contentHash'))
     changed |= record['type'] == 'Task' and record.get('status') in {'TODO', 'READY', 'RUNNING', 'BLOCKED'}
-    changed |= bool(previous_triples) and record['type'] in {'Contract', 'Requirement', 'Decision'} and previous_triples != {t for t in graph.triples if t[0] == node}
+    changed |= bool(previous_triples) and record['type'] in {'Contract', 'Requirement', 'Decision'} and previous_triples != graph.about(node)
     if changed:
         for dep in reachable(graph, {node}) - {node}:
             if graph.has_type(dep, 'Artifact'):
@@ -294,11 +476,11 @@ def apply_record(graph, record, root, ontology):
                     if graph.has_type(dep, 'Task'):
                         graph.set(dep, O + 'status', 'TODO')
     reconcile(graph, ontology)
-    validate(graph, root, ontology)
+    validate(graph, root, ontology, check_task_records=False)
     return node
 
 
-def snapshot(graph, ontology, root, focus=None, budget=4000):
+def snapshot(graph, ontology, root, focus=None, budget=4000, compact=False):
     validate(graph, root, ontology)
     tasks = graph.typed('Task')
     if focus:
@@ -313,22 +495,35 @@ def snapshot(graph, ontology, root, focus=None, budget=4000):
     total = sum(float(graph.one(t, O + 'weight', '1')) for t in tasks)
     def node_data(node):
         data = {'id': short(node), 'type': graph.one(node, TYPE).removeprefix(O)}
-        for _, pred, value, resource in sorted(t for t in graph.triples if t[0] == node and t[1] != TYPE):
+        for _, pred, value, resource in sorted(t for t in graph.about(node) if t[1] != TYPE):
             key = pred.removeprefix(O)
             data.setdefault(key, []).append(short(value) if resource and value.startswith(project(graph) + '/') else value)
         return data
-    packet = {'project': graph.one(project(graph), O + 'title'), 'revision': int(graph.one(project(graph), O + 'revision')), 'progress': {'completed_weight': done, 'total_weight': total, 'percent': round(100 * done / total, 2) if total else None, 'definition': 'Evidence-gated DONE task weights / all task weights; not confidence or likelihood'}, 'active_task': node_data(selected) if selected else None, 'workflow_skill': None, 'engineering_candidates': [], 'context': [], 'evidence': [], 'uncertainty': [], 'warnings': [], 'blockers': [], 'recommendations': [], 'communication': [], 'task_index': [{'id': short(t), 'phase': graph.one(t, O + 'phase').removeprefix(O), 'status': graph.one(t, O + 'status'), 'owner': graph.one(t, O + 'owner')} for t in tasks], 'routing_graph_hash': hashlib.sha256(json.dumps(sorted(ontology.triples)).encode()).hexdigest()}
+    packet = {'project': graph.one(project(graph), O + 'title'), 'revision': int(graph.one(project(graph), O + 'revision')), 'progress': {'completed_weight': done, 'total_weight': total, 'percent': round(100 * done / total, 2) if total else None, 'definition': 'Evidence-gated DONE task weights / all task weights; not confidence or likelihood'}, 'active_task': node_data(selected) if selected else None, 'workflow_skill': None, 'engineering_candidates': [], 'context': [], 'evidence': [], 'uncertainty': [], 'warnings': [], 'blockers': [], 'recommendations': [], 'communication': [], 'task_index': [{'id': short(t), 'phase': graph.one(t, O + 'phase').removeprefix(O), 'status': graph.one(t, O + 'status')} for t in tasks[:TASK_LIMIT]], 'task_count': len(tasks), 'task_index_remaining': max(0, len(tasks) - TASK_LIMIT)}
     relevant = {project(graph)}
     if selected:
         relevant.add(selected)
-        queue = [selected]
-        while queue:
-            node = queue.pop()
-            for pred in ['dependsOn', 'usesArtifact', 'derivedFrom']:
-                for dep in graph.values(node, O + pred):
-                    if dep not in relevant:
-                        relevant.add(dep); queue.append(dep)
+        # Bound context to direct dependencies and their accepted artifacts.
+        for pred in ['dependsOn', 'usesArtifact', 'derivedFrom']:
+            relevant.update(graph.values(selected, O + pred))
+        for predecessor in list(relevant):
+            if graph.has_type(predecessor, 'Task'):
+                relevant.update(graph.values(predecessor, O + 'usesArtifact'))
         phase = next(p for p in phases(ontology) if p['id'] == graph.one(selected, O + 'phase'))
+        record = graph.one(selected, O + 'taskRecord')
+        if record:
+            details = json.loads(task_path(root, selected).read_text(encoding='utf-8'))
+            packet['active_task']['last_update'] = details.get('lastUpdate', details['updatedAt'])
+            packet['active_task']['record_path'] = record
+            if details.get('description'):
+                packet['active_task']['description'] = details['description']
+            # Task-owned evidence is reference metadata, not a verified PASS claim.
+            # Real completion gates still require independently checked RDF Evidence.
+            for source, output in [('evidence', 'task_evidence_refs'),
+                                   ('proofs', 'task_proof_refs'),
+                                   ('files', 'task_file_refs')]:
+                if details.get(source):
+                    packet['active_task'][output] = details[source]
         packet['workflow_skill'] = phase['skill']
         packet['engineering_candidates'] = phase['engineering']
         packet['context'] = [node_data(n) for n in sorted(relevant - {selected, project(graph)})]
@@ -346,36 +541,86 @@ def snapshot(graph, ontology, root, focus=None, budget=4000):
         packet['blockers'] = [node_data(n) for n in graph.typed('Blocker') if graph.one(n, O + 'status') == 'OPEN']
         packet['warnings'] = [node_data(n) for n in graph.typed('Warning') if graph.one(n, O + 'status') == 'OPEN']
         packet['next_action'] = 'Review blocked/unmet dependencies; DONE is not assumed when no task is ready.'
+    if compact and selected:
+        # Output-focused projection; full graph remains validated, unmodified and authoritative.
+        # Preserve all blockers, uncertainty, required evidence and completion gates.
+        def pick(item, keys):
+            return {key: item[key] for key in keys if key in item}
+
+        active = ('id', 'type', 'title', 'owner', 'status', 'phase',
+                  'requiredKind', 'dependsOn', 'usesArtifact', 'derivedFrom',
+                  'last_update', 'record_path', 'description', 'task_evidence_refs',
+                  'task_proof_refs', 'task_file_refs')
+        context = ('id', 'type', 'title', 'status', 'phase', 'owner',
+                   'kind', 'path', 'summary', 'requiredKind',
+                   'dependsOn', 'usesArtifact')
+        evidence = ('id', 'type', 'supports', 'outcome', 'proofPath',
+                    'current_provenance_pass')
+        signals = ('id', 'type', 'status', 'summary', 'severity', 'blocking',
+                   'affects', 'assesses', 'source', 'target', 'messageStatus',
+                   'externalReference', 'method', 'rationale', 'value',
+                   'calibrated', 'eventScope', 'timeHorizon', 'basis')
+        full = packet
+        packet = {
+            'project': full['project'],
+            'revision': full['revision'],
+            'task_count': full['task_count'],
+            'active_task': pick(full['active_task'], active),
+            'workflow_skill': full['workflow_skill'],
+            'progress': {'percent': full['progress']['percent']},
+            'completion_gates': full['completion_gates'],
+        }
+        if full['engineering_candidates']:
+            packet['engineering_candidates'] = full['engineering_candidates']
+        for name, fields in [('context', context), ('evidence', evidence),
+                             ('uncertainty', signals), ('warnings', signals),
+                             ('blockers', signals), ('recommendations', signals),
+                             ('communication', signals)]:
+            if full[name]:
+                packet[name] = [pick(item, fields) for item in full[name]]
     estimate = math.ceil(len(json.dumps(packet, ensure_ascii=False).encode('utf-8')) / 3)
-    packet['context_budget'] = {'estimate': estimate, 'limit': budget, 'overflow': estimate > budget, 'method': 'UTF-8 bytes/3 heuristic for packet only, not observed model tokens', 'policy': 'No mandatory facts silently removed; split work or increase the budget if overflowing.'}
+    packet['context_budget'] = {'estimate': estimate, 'limit': budget, 'overflow': estimate > budget,
+                                'method': 'UTF-8 bytes/3 approximation; not billed tokens'}
     return packet
 
 
-def initialize(name, title, output, ontology):
+def initialize(name, title, output, ontology, scale='large', create_records=False):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', name):
         raise ValueError('Project ID must use lowercase hyphen-case')
     if output.exists():
         raise ValueError('Refuse to overwrite existing project state')
     graph = Store(); p = O + 'project:' + name
     graph.add(p, TYPE, O + 'Project', True); graph.add(p, O + 'title', title); graph.add(p, O + 'revision', 0)
+    if scale not in {'small', 'medium', 'large'}:
+        raise ValueError('Scale must be small, medium or large')
+    selected = phases(ontology)
+    if scale == 'small':
+        selected = selected[:1]
+    elif scale == 'medium':
+        selected = [p for p in selected if p['id'] in {O + 'discover', O + 'build', O + 'verify'}]
     previous = None
-    for phase in phases(ontology):
+    for phase in selected:
         phase_name = phase['id'].removeprefix(O)
         task = p + '/task-' + phase_name
         graph.add(task, TYPE, O + 'Task', True); graph.add(task, O + 'phase', phase['id'], True); graph.add(task, O + 'belongsTo', p, True)
         graph.add(task, O + 'title', phase_name.capitalize() + ' project work')
-        graph.add(task, O + 'owner', 'coordinator'); graph.add(task, O + 'weight', 1)
+        graph.add(task, O + 'owner', 'coordinator')  # Default unit weight is implicit.
         graph.add(task, O + 'requiredKind', phase['required_kind'])
         graph.add(task, O + 'status', 'TODO' if previous else 'READY')
         if previous:
             graph.add(task, O + 'dependsOn', previous, True)
         previous = task
     output.parent.mkdir(parents=True, exist_ok=True)
-    validate(graph, output.parent, ontology); graph.write(output)
+    validate(graph, output.parent, ontology)
+    if create_records:
+        for task in graph.typed('Task'):
+            save_task_document(graph, task, output.parent, 0)
+        validate(graph, output.parent, ontology)
+    graph.write(output)
     return graph
 
 
-def bootstrap(root, ontology, name=None, title=None):
+def bootstrap(root, ontology, name=None, title=None, dry_run=False):
     """Create or validate root state without resetting an existing project."""
     root = root.resolve()
     if not root.is_dir():
@@ -383,21 +628,32 @@ def bootstrap(root, ontology, name=None, title=None):
     path = root / 'knowledge.owl'
     if path.is_symlink():
         raise ValueError('Canonical state must not be a symlink')
+    if dry_run:
+        # Preview only: nothing is written, so the user can approve first.
+        if path.exists():
+            return {'state': str(path), 'created': False, 'dry_run': True,
+                    'would_create': [], 'proposal': {'scale': 'existing'}}
+        proposal = project_scale(root)
+        count = {'small': 1, 'medium': 3, 'large': 7}[proposal['scale']]
+        tasks = [p['id'].removeprefix(O) for p in phases(ontology)]
+        tasks = tasks[:1] if count == 1 else [t for t in tasks if t in {'discover', 'build', 'verify'}] if count == 3 else tasks
+        return {'state': str(path), 'created': False, 'dry_run': True, 'proposal': proposal,
+                'would_create': ['knowledge.owl'] + ['.ontolink/tasks/task-' + t + '.json' for t in tasks]}
     lock = path.with_suffix('.owl.lock')
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    acquire_lock(lock)
     try:
-        os.close(fd)
         created = not path.exists()
+        proposal = project_scale(root) if created else {'scale': 'existing', 'strategy': 'Preserve established tasks'}
         if created:
             inferred = re.sub(r'[^a-z0-9]+', '-', root.name.lower()).strip('-')[:64] or 'project'
-            graph = initialize(name or inferred, title or root.name, path, ontology)
+            graph = initialize(name or inferred, title or root.name, path, ontology, scale=proposal['scale'], create_records=True)
         else:
             try:
                 graph = Store.read(path)
             except ParseError as error:
                 raise ValueError('Invalid canonical RDF/XML state; preserve and repair it') from error
             validate(graph, root, ontology)
-        return {'state': str(path), 'created': created, 'context': snapshot(graph, ontology, root)}
+        return {'state': str(path), 'created': created, 'proposal': proposal, 'context': snapshot(graph, ontology, root)}
     finally:
         lock.unlink(missing_ok=True)
 
@@ -405,10 +661,9 @@ def bootstrap(root, ontology, name=None, title=None):
 def update_file(path, record, expected, ontology):
     # Lock file plus compare-and-swap prevents two cooperating writers from losing updates.
     lock = path.with_suffix(path.suffix + '.lock')
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    acquire_lock(lock)
     temporary = None
     try:
-        os.close(fd)
         graph = Store.read(path); p = project(graph)
         actual = int(graph.one(p, O + 'revision'))
         if expected != actual:
@@ -416,14 +671,64 @@ def update_file(path, record, expected, ontology):
         updated = copy.deepcopy(graph)
         node = apply_record(updated, record, path.parent, ontology)
         updated.set(p, O + 'revision', actual + 1)
-        event = p + '/event-' + str(actual + 1)
-        updated.add(event, TYPE, O + 'Event', True); updated.add(event, O + 'affects', node, True)
-        updated.add(event, O + 'belongsTo', p, True)
-        updated.add(event, O + 'action', 'record-upsert'); updated.add(event, O + 'createdAt', stamp())
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='ontolink-', suffix='.owl', delete=False) as tmp:
-            temporary = Path(tmp.name)
-        updated.write(temporary); os.replace(temporary, path)
-        return {'revision': actual + 1, 'recorded': short(node), 'invalidated': [short(a) for a in updated.typed('Artifact') if updated.one(a, O + 'status') == 'STALE']}
+        # Store only latest task updates; do not append Event nodes or receipts.
+        excluded = {O + 'taskRecord', O + 'taskRecordHash', O + 'updatedAt'}
+        def state_of(g, task):
+            return {triple for triple in g.about(task) if triple[1] not in excluded}
+        related = {node} | set(updated.values(node, O + 'supports'))
+        related |= set(updated.values(node, O + 'affects'))
+        related |= set(updated.values(node, O + 'assesses'))
+        related |= set(updated.values(node, O + 'target'))
+        touching = reachable(updated, related) | related
+        affected = [task for task in updated.typed('Task')
+                    if (record['type'] == 'Task' and task == node)
+                    or state_of(updated, task) != state_of(graph, task)
+                    or task in touching]
+        backups = {task_path(path.parent, task):
+                   (task_path(path.parent, task).read_bytes()
+                    if task_path(path.parent, task).exists() else None)
+                   for task in affected}
+        # The old auto-generated Event nodes are retired only when nobody references them.
+        legacy_events = set()
+        for event in updated.typed('Event'):
+            if (re.fullmatch(r'.*/event-[0-9]+', event)
+                    and updated.one(event, O + 'action') == 'record-upsert'
+                    and not any(t[3] and t[2] == event for t in updated.triples)):
+                legacy_events.add(event)
+        if legacy_events:
+            updated.triples = {triple for triple in updated.triples
+                               if triple[0] not in legacy_events}
+        archive = None
+        try:
+            for task in affected:
+                save_task_document(updated, task, path.parent, actual + 1,
+                                   record if task == node and record['type'] == 'Task' else None)
+            validate(updated, path.parent, ontology)
+            # A checkpoint is preserved before compaction or at bounded large revisions.
+            if legacy_events or (path.stat().st_size > 150_000 and actual % 50 == 0):
+                archive_dir = path.parent / '.ontolink' / 'archive'
+                if archive_dir.is_symlink():
+                    raise ValueError('Archive directory cannot be a symlink')
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                archive = archive_dir / ('knowledge-revision-' + str(actual) + '.owl')
+                with archive.open('xb') as stream:
+                    stream.write(path.read_bytes())
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix='ontolink-', suffix='.owl', delete=False) as tmp:
+                temporary = Path(tmp.name)
+            updated.write(temporary)
+            os.replace(temporary, path)
+        except Exception:
+            for record_path, original in backups.items():
+                if original is None:
+                    record_path.unlink(missing_ok=True)
+                else:
+                    record_path.write_bytes(original)
+            raise
+        return {'revision': actual + 1, 'recorded': short(node),
+                'task_records_updated': len(affected),
+                'archive': str(archive.relative_to(path.parent)) if archive else None,
+                'invalidated': [short(a) for a in updated.typed('Artifact')
+                                if updated.one(a, O + 'status') == 'STALE']}
     finally:
         if temporary and temporary.exists():
             temporary.unlink()
@@ -433,25 +738,31 @@ def update_file(path, record, expected, ontology):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ontology', type=Path, default=ONTOLOGY)
+    parser.add_argument('--pretty', action='store_true', help='Indented JSON for humans (default: compact)')
     sub = parser.add_subparsers(dest='command', required=True)
     boot = sub.add_parser('bootstrap', help='Create or reuse knowledge.owl at the project root')
     boot.add_argument('--root', type=Path, default=Path.cwd())
     boot.add_argument('--project'); boot.add_argument('--title')
-    init = sub.add_parser('init'); init.add_argument('--project', required=True); init.add_argument('--title', required=True); init.add_argument('--output', type=Path, required=True)
+    boot.add_argument('--dry-run', action='store_true', help='Show what would be created; write nothing')
+    init = sub.add_parser('init'); init.add_argument('--project', required=True); init.add_argument('--title', required=True); init.add_argument('--output', type=Path, required=True); init.add_argument('--scale', choices=['small', 'medium', 'large'], default='small')
     for command in ['validate', 'context', 'record']:
         child = sub.add_parser(command); child.add_argument('--state', type=Path, required=True)
         if command == 'context':
             child.add_argument('--task'); child.add_argument('--budget', type=int, default=4000)
+            child.add_argument('--compact', action='store_true')
         if command == 'record':
-            child.add_argument('--input', type=Path, required=True); child.add_argument('--expected-revision', type=int, required=True)
+            source = child.add_mutually_exclusive_group(required=True)
+            source.add_argument('--input', type=Path)
+            source.add_argument('--json', help='Inline JSON avoids extra payload files')
+            child.add_argument('--expected-revision', type=int, required=True)
     args = parser.parse_args(); ontology = Store.read(args.ontology)
     try:
         if args.command == 'bootstrap':
-            result = bootstrap(args.root, ontology, args.project, args.title)
+            result = bootstrap(args.root, ontology, args.project, args.title, args.dry_run)
         elif args.command == 'init':
-            g = initialize(args.project, args.title, args.output, ontology); result = snapshot(g, ontology, args.output.parent)
+            g = initialize(args.project, args.title, args.output, ontology, scale=args.scale, create_records=True); result = snapshot(g, ontology, args.output.parent)
         elif args.command == 'record':
-            result = update_file(args.state, json.loads(args.input.read_text()), args.expected_revision, ontology)
+            result = update_file(args.state, json.loads(args.json if args.json is not None else args.input.read_text(encoding='utf-8')), args.expected_revision, ontology)
         else:
             graph = Store.read(args.state)
             if args.command == 'validate':
@@ -459,8 +770,9 @@ def main():
             else:
                 if args.budget < 1:
                     raise ValueError('Budget must be positive')
-                result = snapshot(graph, ontology, args.state.parent, args.task, args.budget)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+                result = snapshot(graph, ontology, args.state.parent, args.task, args.budget,
+                                  compact=args.compact)
+        print(dumps(result, args.pretty))
     except (ValueError, OSError, TypeError, KeyError) as error:
         parser.exit(2, 'OntoLink: ' + str(error) + '\n')
 

@@ -75,7 +75,25 @@ def run_json(script, *args):
     return json.loads(result.stdout)
 
 
-def setup(project, skills_dir='.agents/skills', state_path='knowledge.owl', source=SOURCE):
+HOST_FILES = ('AGENTS.md', 'GEMINI.md', 'CLAUDE.md')
+
+
+def host_targets(project, host_files):
+    """Default: AGENTS.md, plus GEMINI.md/CLAUDE.md only when the project already has them."""
+    if host_files is None:
+        return ['AGENTS.md'] + [name for name in HOST_FILES[1:] if (project / name).is_file()]
+    names = [name.strip() for name in host_files.split(',') if name.strip()]
+    if names == ['none']:
+        return []
+    unknown = set(names) - set(HOST_FILES)
+    if unknown:
+        raise ValueError('Unsupported host file(s): ' + ', '.join(sorted(unknown))
+                         + '; choose from ' + ', '.join(HOST_FILES) + ' or none')
+    return list(dict.fromkeys(names))
+
+
+def setup(project, skills_dir='.agents/skills', state_path='knowledge.owl', source=SOURCE,
+          host_files=None, dry_run=False):
     project = Path(project).resolve(strict=True)
     source = Path(source).resolve(strict=True)
     if project == source or project.is_relative_to(source):
@@ -97,35 +115,43 @@ def setup(project, skills_dir='.agents/skills', state_path='knowledge.owl', sour
     data = safe_path(state.parent, '.ontolink')
     if data.is_symlink():
         raise ValueError('Generated directory cannot be a symlink')
+    hosts = host_targets(project, host_files)
+    package_target = safe_path(project, str(Path(skills_dir) / 'ontolink-skills'))
+    # npx/Skills-CLI installs already placed the package here: wire it up in place.
+    in_place = package_target.resolve() == source
+    if dry_run:
+        plan = [] if in_place else [str(package_target.relative_to(project))]
+        plan += ['.rule/' + rule.name for rule in sorted(rules.iterdir())
+                 if rule.is_file() and rule.suffix in {'.md', '.py'}]
+        plan += hosts
+        if not state.exists():
+            plan += [state_path, '.ontolink/tasks/']
+        return {'dryRun': True, 'sourceVersion': catalog['version'], 'inPlace': in_place,
+                'canonicalState': state_path, 'stateExists': state.exists(),
+                'wouldWrite': plan, 'hostFiles': hosts}
     data.mkdir(exist_ok=True)
     spec = importlib.util.spec_from_file_location('ontolink_setup_adapter', rules / 'ontolink.py')
     adapter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(adapter)
     existing = state.read_bytes() if state.exists() else None
     changes = []
-    backup = adapter.inside(data, 'backups/' + uuid4().hex)
-    backup.mkdir(parents=True)
+    backup = adapter.inside(data, 'archive/setup-' + uuid4().hex)
     applied = []
     # The wrapper's same lock prevents cooperating record/refresh calls during setup.
     with adapter.session_lock(data):
-        for folder in ['records', 'proofs', 'artifacts']:
-            adapter.inside(data, folder).mkdir(exist_ok=True)
         if state.with_suffix(state.suffix + '.lock').exists():
             raise ValueError('Canonical state has an active writer lock; retry after it finishes')
         if existing is not None:
             run_json(core / 'scripts/mediator.py', 'validate', '--state', state)
-        metadata = adapter.inside(data, 'installation.json')
-        previous = json.loads(metadata.read_text(encoding='utf-8')) if metadata.exists() else {}
-        if not isinstance(previous, dict):
-            raise ValueError('Existing installation metadata must be a JSON object')
         with tempfile.TemporaryDirectory(prefix='setup-', dir=data) as temporary:
             stage = Path(temporary)
-            target = safe_path(project, str(Path(skills_dir) / 'ontolink-skills'))
-            if target == source or target.is_relative_to(source) or source.is_relative_to(target):
-                raise ValueError('Installation must not overwrite its source package')
-            incoming = stage / 'ontolink-skills'
-            shutil.copytree(source, incoming, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-            changes.append((target, incoming))
+            target = package_target
+            if not in_place:
+                if target == source or target.is_relative_to(source) or source.is_relative_to(target):
+                    raise ValueError('Installation must not overwrite its source package')
+                incoming = stage / 'ontolink-skills'
+                shutil.copytree(source, incoming, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+                changes.append((target, incoming))
             # Move prior managed phase copies into the bundle, retaining backups.
             for entry in catalog['skills']:
                 if entry['role'] != 'phase':
@@ -142,13 +168,14 @@ def setup(project, skills_dir='.agents/skills', state_path='knowledge.owl', sour
                     incoming = stage / ('rule-' + rule.name)
                     shutil.copy2(rule, incoming)
                     changes.append((safe_path(project, '.rule/' + rule.name), incoming))
+            skill_root = Path(skills_dir, 'ontolink-skills').as_posix()
+            state_flag = '' if state_path == 'knowledge.owl' else ' --state ' + state_path
             block = ('<!-- ontolink:start -->\n'
-                     'Before project work, read `.rule/ONTOLOGY-FIRST.md`. Resolve the installed\n'
-                     '`ontolink-skills` coordinator and run `.rule/ontolink.py start` with its actual\n'
-                     '`--skill-root` and the canonical `--state` when configured. Keep generated\n'
-                     'OntoLink records, proofs and text under the fixed `.ontolink/` directory.\n'
+                     'OntoLink tracks this project. Before project work, read `.rule/ONTOLOGY-FIRST.md`, then run:\n'
+                     f'`python .rule/ontolink.py start --root . --skill-root {skill_root}{state_flag}`\n'
+                     'Task details live in `.ontolink/tasks/`; other `.ontolink` folders are optional.\n'
                      '<!-- ontolink:end -->')
-            for name in ['AGENTS.md', 'GEMINI.md']:
+            for name in hosts:
                 target = safe_path(project, name)
                 if target.is_symlink():
                     raise ValueError('Host instruction files cannot be symlinks')
@@ -166,9 +193,12 @@ def setup(project, skills_dir='.agents/skills', state_path='knowledge.owl', sour
                 incoming = stage / name
                 incoming.write_text(text, encoding='utf-8')
                 changes.append((target, incoming))
-            adapter.atomic_json(backup / 'manifest.json', {'paths': [str(target.relative_to(project)) for target, _ in changes]})
-            if existing is not None:
-                shutil.copy2(state, backup / 'knowledge.owl')
+            has_old_files = existing is not None or any(
+                target.exists() or target.is_symlink() for target, _ in changes)
+            if has_old_files:
+                backup.mkdir(parents=True, exist_ok=True)
+                if existing is not None:
+                    shutil.copy2(state, backup / 'knowledge.owl')
             try:
                 for index, (target, incoming) in enumerate(changes):
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -186,19 +216,17 @@ def setup(project, skills_dir='.agents/skills', state_path='knowledge.owl', sour
                 refreshed = adapter.refresh(installed, state, data)
                 if existing is not None and state.read_bytes() != existing:
                     raise ValueError('Canonical state changed during setup; stop and inspect concurrent activity')
-                result = {'previousVersion': previous.get('sourceVersion'),
-                          'sourceVersion': catalog['version'], 'skillsDirectory': skills_dir,
-                          'canonicalState': state_path, 'backup': str(backup.relative_to(state.parent)),
+                result = {'sourceVersion': catalog['version'], 'skillsDirectory': skills_dir,
+                          'canonicalState': state_path, 'inPlace': in_place, 'hostFiles': hosts,
+                          'backup': str(backup.relative_to(state.parent)) if has_old_files else None,
                           'revision': refreshed['context']['revision'],
                           'paths': [str(target.relative_to(project)) for target, _ in changes]}
-                adapter.atomic_json(adapter.inside(data, 'installation.json'), result)
                 return result
             except Exception:
                 for target, old, had_old in reversed(applied):
                     remove(target)
                     if had_old:
                         copy(old, target)
-                adapter.inside(data, 'context.json').unlink(missing_ok=True)
                 raise
 
 
@@ -207,9 +235,14 @@ def main():
     parser.add_argument('--project', type=Path, required=True)
     parser.add_argument('--skills-dir', default='.agents/skills')
     parser.add_argument('--state', default='knowledge.owl')
+    parser.add_argument('--host-files', help='Comma list of AGENTS.md,GEMINI.md,CLAUDE.md or "none" '
+                        '(default: AGENTS.md plus existing GEMINI.md/CLAUDE.md)')
+    parser.add_argument('--dry-run', action='store_true', help='Show what would be written; change nothing')
     args = parser.parse_args()
     try:
-        print(json.dumps(setup(args.project, args.skills_dir, args.state), ensure_ascii=False, indent=2))
+        print(json.dumps(setup(args.project, args.skills_dir, args.state,
+                               host_files=args.host_files, dry_run=args.dry_run),
+                         ensure_ascii=False, indent=2))
     except (OSError, ValueError, TypeError) as error:
         parser.exit(2, 'OntoLink setup: ' + str(error) + '\n')
 
