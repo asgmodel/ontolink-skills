@@ -50,7 +50,7 @@ class ProjectRulesTests(unittest.TestCase):
         self.assertNotIn('index', hits)
         self.assertNotIn('components', hits['tasks'][0])
         focused = self.execute('context', task='task-discover')['context']
-        full = self.execute('context')['context']
+        full = self.execute('context', full=True)['context']
         self.assertEqual(focused['active_task']['id'], 'task-discover')
         self.assertNotIn('task_index', focused)
         self.assertEqual(focused['completion_gates'], full['completion_gates'])

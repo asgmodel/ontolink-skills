@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
 import tempfile
 from datetime import datetime, timezone
 from xml.etree.ElementTree import ParseError
@@ -22,6 +23,40 @@ RESOURCES = {'dependsOn', 'usesArtifact', 'affects', 'supports', 'assesses', 'de
 LISTS = RESOURCES | {'requiredKind'}
 LITERALS = {'title', 'owner', 'role', 'status', 'kind', 'path', 'contentHash', 'proofPath', 'proofHash', 'targetHash', 'outcome', 'summary', 'severity', 'rationale', 'method', 'value', 'calibrated', 'eventScope', 'timeHorizon', 'messageStatus', 'externalReference', 'weight', 'createdAt', 'blocking', 'action', 'basis'}
 HASH = re.compile(r'^[a-f0-9]{64}$')
+
+
+class LockedError(FileExistsError):
+    """Another writer holds the state lock (or a crashed writer left it behind)."""
+
+
+def lock_owner(lock):
+    try:
+        info = json.loads(Path(lock).read_text(encoding='utf-8'))
+        return info if isinstance(info, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def acquire_lock(lock):
+    """Create ``lock`` exclusively and record who owns it."""
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        info = lock_owner(lock)
+        owner = (f"pid {info.get('pid')} on {info.get('host')} since {info.get('createdAt')}"
+                 if info.get('pid') else 'unknown owner')
+        raise LockedError(f'State is locked by another OntoLink writer ({owner}): {lock}. '
+                          'Wait for it to finish. If no OntoLink command is running, '
+                          'release it with: .rule/ontolink.py unlock') from None
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        json.dump({'pid': os.getpid(), 'host': socket.gethostname(), 'createdAt': stamp()}, stream)
+
+
+def dumps(data, pretty=False):
+    """Compact JSON by default: agents pay for every whitespace byte."""
+    if pretty:
+        return json.dumps(data, ensure_ascii=False, indent=2)
+    return json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
 
 def sha(path):
@@ -42,6 +77,15 @@ def local_path(root, value):
 
 
 def phases(ontology):
+    cached = getattr(ontology, '_ontolink_phases', None)
+    if cached is not None and cached[0] == ontology.version:
+        return [dict(item) for item in cached[1]]
+    result = _phases(ontology)
+    ontology._ontolink_phases = (ontology.version, [dict(item) for item in result])
+    return result
+
+
+def _phases(ontology):
     result = []
     for node in ontology.typed('Phase'):
         route = ontology.one(node, O + 'routesTo')
@@ -90,13 +134,20 @@ def evidence_valid(graph, evidence, root):
         return False
 
 
+LINKS = (O + 'dependsOn', O + 'usesArtifact', O + 'derivedFrom')
+
+
 def reachable(graph, seeds):
-    found = set(seeds)
-    while True:
-        more = {s for s, p, v, r in graph.triples if r and p in {O + 'dependsOn', O + 'usesArtifact', O + 'derivedFrom'} and v in found}
-        if more <= found:
-            return found
-        found |= more
+    """Seeds plus every node that depends on them, directly or transitively."""
+    found, pending = set(seeds), list(seeds)
+    while pending:
+        node = pending.pop()
+        for predicate in LINKS:
+            for subject in graph.referrers(predicate, node):
+                if subject not in found:
+                    found.add(subject)
+                    pending.append(subject)
+    return found
 
 
 def active_blocks(graph, task):
@@ -132,8 +183,8 @@ TASK_LIMIT = 8
 def task_document(graph, node, revision, previous=None, detail=None):
     """Build one compact JSON record with each relationship represented once."""
     properties, relationships = {}, {}
-    for subject, predicate, value, resource in sorted(graph.triples):
-        if subject != node or predicate == TYPE:
+    for subject, predicate, value, resource in sorted(graph.about(node)):
+        if predicate == TYPE:
             continue
         key = predicate.removeprefix(O)
         if key in {'taskRecord', 'taskRecordHash', 'updatedAt', 'createdAt'}:
@@ -197,13 +248,15 @@ def save_task_document(graph, node, root, revision, detail=None):
     graph.set(node, O + 'taskRecord', '.ontolink/tasks/' + short(node) + '.json')
     graph.set(node, O + 'taskRecordHash', hashlib.sha256(content).hexdigest())
     # updatedAt is stored in the task JSON; do not duplicate it in the graph.
-    graph.triples = {t for t in graph.triples if t[:2] != (node, O + 'updatedAt')}
+    graph.remove(node, O + 'updatedAt')
 
 
 def project_scale(root):
     """Choose task scaffolding from the real source footprint."""
-    excluded = {'.git', '.ontolink', '.agents', 'node_modules', '.venv',
-                'venv', '__pycache__', 'dist', 'build', 'bin', 'obj'}
+    # Agent/tooling folders (installed skills, rules) are not application source.
+    excluded = {'.git', '.ontolink', '.agents', '.claude', '.codex', '.gemini', '.cursor',
+                '.windsurf', '.rule', 'node_modules', '.venv', 'venv', '__pycache__',
+                'dist', 'build', 'bin', 'obj'}
     count = 0
     for path in root.rglob('*'):
         if set(path.relative_to(root).parts) & excluded or not path.is_file():
@@ -237,6 +290,10 @@ def validate(graph, root, ontology, check_task_records=True):
             raise ValueError('Unsupported state predicate')
     phase_map = {item['id']: item for item in phases(ontology)}
     phase_ids = set(phase_map)
+    # Lowest phase order that still has an unfinished task (computed once, not per task).
+    open_orders = [phase_map[graph.one(t, O + 'phase')]['order'] for t in graph.typed('Task')
+                   if graph.one(t, O + 'phase') in phase_map and graph.one(t, O + 'status') != 'DONE']
+    first_open = min(open_orders, default=None)
     for task in graph.typed('Task'):
         record = graph.one(task, O + 'taskRecord')
         if check_task_records and record is not None:
@@ -273,29 +330,31 @@ def validate(graph, root, ontology, check_task_records=True):
         if phase_map[phase]['required_kind'] not in graph.values(task, O + 'requiredKind'):
             raise ValueError('Task cannot remove the ontology-required outcome kind')
         if graph.one(task, O + 'status') in {'READY', 'RUNNING', 'DONE'}:
-            for earlier in phases(ontology):
-                if earlier['order'] >= phase_map[phase]['order']:
-                    break
-                earlier_tasks = [t for t in graph.typed('Task') if graph.one(t, O + 'phase') == earlier['id']]
-                if earlier_tasks and any(graph.one(t, O + 'status') != 'DONE' for t in earlier_tasks):
-                    raise ValueError('Earlier phase is incomplete: ' + earlier['id'])
+            if first_open is not None and first_open < phase_map[phase]['order']:
+                earlier = next(item['id'] for item in phases(ontology) if item['order'] == first_open)
+                raise ValueError('Earlier phase is incomplete: ' + earlier)
         weight = float(graph.one(task, O + 'weight', '1'))
         if not math.isfinite(weight) or weight <= 0:
             raise ValueError('Task weight must be finite and positive')
         if graph.one(task, O + 'status') == 'DONE' and task_gate(graph, task, root):
             raise ValueError('DONE task lacks current evidence or has unmet dependencies/blockers: ' + short(task))
+    # Iterative depth-first search: long dependency chains cannot hit Python's recursion limit.
     visited, pending = set(), set()
-    def visit(node):
-        if node in pending:
-            raise ValueError('Dependency cycle')
-        if node in visited:
-            return
-        pending.add(node)
-        for dep in graph.values(node, O + 'dependsOn') + graph.values(node, O + 'derivedFrom'):
-            visit(dep)
-        pending.remove(node); visited.add(node)
-    for node in graph.subjects():
-        visit(node)
+    for start in sorted(graph.subjects()):
+        if start in visited:
+            continue
+        stack = [(start, iter(graph.values(start, O + 'dependsOn') + graph.values(start, O + 'derivedFrom')))]
+        pending.add(start)
+        while stack:
+            node, children = stack[-1]
+            child = next(children, None)
+            if child is None:
+                stack.pop(); pending.discard(node); visited.add(node)
+            elif child in pending:
+                raise ValueError('Dependency cycle at ' + short(child))
+            elif child not in visited:
+                pending.add(child)
+                stack.append((child, iter(graph.values(child, O + 'dependsOn') + graph.values(child, O + 'derivedFrom'))))
     for artifact in graph.typed('Artifact'):
         if graph.one(artifact, O + 'status') not in {'CURRENT', 'STALE'}:
             raise ValueError('Artifact status must be CURRENT or STALE')
@@ -342,6 +401,9 @@ def validate(graph, root, ontology, check_task_records=True):
 
 def reconcile(graph, ontology):
     phase_order = {p['id']: p['order'] for p in phases(ontology)}
+    # Status changes below never create or remove DONE, so this is computed once.
+    first_open = min((phase_order.get(graph.one(t, O + 'phase'), 999) for t in graph.typed('Task')
+                      if graph.one(t, O + 'status') != 'DONE'), default=None)
     for task in graph.typed('Task'):
         status = graph.one(task, O + 'status')
         if status == 'DONE':
@@ -351,7 +413,7 @@ def reconcile(graph, ontology):
         current_order = phase_order.get(graph.one(task, O + 'phase'))
         if current_order is None:
             raise ValueError('Unknown task phase')
-        unmet |= any(graph.one(t, O + 'status') != 'DONE' for t in graph.typed('Task') if phase_order.get(graph.one(t, O + 'phase'), 999) < current_order)
+        unmet |= first_open is not None and first_open < current_order
         if active_blocks(graph, task):
             graph.set(task, O + 'status', 'BLOCKED')
         elif unmet:
@@ -365,7 +427,7 @@ def apply_record(graph, record, root, ontology):
     if not isinstance(record, dict) or record.get('type') not in TYPES - {'Event'} or set(record) - (allowed | (TASK_DETAILS if record.get('type') == 'Task' else set())):
         raise ValueError('Unknown record type or fields')
     node = identifier(graph, record.get('id'))
-    previous_triples = {t for t in graph.triples if t[0] == node}
+    previous_triples = graph.about(node)
     original_type = graph.values(node, TYPE)
     if original_type and original_type != [O + record['type']]:
         raise ValueError('Changing a node class is unsupported')
@@ -376,7 +438,7 @@ def apply_record(graph, record, root, ontology):
         if key in {'id', 'type'} or key in TASK_DETAILS:
             continue
         predicate = O + key
-        graph.triples = {t for t in graph.triples if t[:2] != (node, predicate)}
+        graph.remove(node, predicate)
         if value is None:
             continue
         if key == 'phase':
@@ -399,7 +461,7 @@ def apply_record(graph, record, root, ontology):
         graph.add(node, O + 'createdAt', stamp())
     changed = bool(record['type'] == 'Artifact' and previous_hash and previous_hash != graph.one(node, O + 'contentHash'))
     changed |= record['type'] == 'Task' and record.get('status') in {'TODO', 'READY', 'RUNNING', 'BLOCKED'}
-    changed |= bool(previous_triples) and record['type'] in {'Contract', 'Requirement', 'Decision'} and previous_triples != {t for t in graph.triples if t[0] == node}
+    changed |= bool(previous_triples) and record['type'] in {'Contract', 'Requirement', 'Decision'} and previous_triples != graph.about(node)
     if changed:
         for dep in reachable(graph, {node}) - {node}:
             if graph.has_type(dep, 'Artifact'):
@@ -433,7 +495,7 @@ def snapshot(graph, ontology, root, focus=None, budget=4000, compact=False):
     total = sum(float(graph.one(t, O + 'weight', '1')) for t in tasks)
     def node_data(node):
         data = {'id': short(node), 'type': graph.one(node, TYPE).removeprefix(O)}
-        for _, pred, value, resource in sorted(t for t in graph.triples if t[0] == node and t[1] != TYPE):
+        for _, pred, value, resource in sorted(t for t in graph.about(node) if t[1] != TYPE):
             key = pred.removeprefix(O)
             data.setdefault(key, []).append(short(value) if resource and value.startswith(project(graph) + '/') else value)
         return data
@@ -558,7 +620,7 @@ def initialize(name, title, output, ontology, scale='large', create_records=Fals
     return graph
 
 
-def bootstrap(root, ontology, name=None, title=None):
+def bootstrap(root, ontology, name=None, title=None, dry_run=False):
     """Create or validate root state without resetting an existing project."""
     root = root.resolve()
     if not root.is_dir():
@@ -566,10 +628,20 @@ def bootstrap(root, ontology, name=None, title=None):
     path = root / 'knowledge.owl'
     if path.is_symlink():
         raise ValueError('Canonical state must not be a symlink')
+    if dry_run:
+        # Preview only: nothing is written, so the user can approve first.
+        if path.exists():
+            return {'state': str(path), 'created': False, 'dry_run': True,
+                    'would_create': [], 'proposal': {'scale': 'existing'}}
+        proposal = project_scale(root)
+        count = {'small': 1, 'medium': 3, 'large': 7}[proposal['scale']]
+        tasks = [p['id'].removeprefix(O) for p in phases(ontology)]
+        tasks = tasks[:1] if count == 1 else [t for t in tasks if t in {'discover', 'build', 'verify'}] if count == 3 else tasks
+        return {'state': str(path), 'created': False, 'dry_run': True, 'proposal': proposal,
+                'would_create': ['knowledge.owl'] + ['.ontolink/tasks/task-' + t + '.json' for t in tasks]}
     lock = path.with_suffix('.owl.lock')
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    acquire_lock(lock)
     try:
-        os.close(fd)
         created = not path.exists()
         proposal = project_scale(root) if created else {'scale': 'existing', 'strategy': 'Preserve established tasks'}
         if created:
@@ -589,10 +661,9 @@ def bootstrap(root, ontology, name=None, title=None):
 def update_file(path, record, expected, ontology):
     # Lock file plus compare-and-swap prevents two cooperating writers from losing updates.
     lock = path.with_suffix(path.suffix + '.lock')
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    acquire_lock(lock)
     temporary = None
     try:
-        os.close(fd)
         graph = Store.read(path); p = project(graph)
         actual = int(graph.one(p, O + 'revision'))
         if expected != actual:
@@ -603,8 +674,7 @@ def update_file(path, record, expected, ontology):
         # Store only latest task updates; do not append Event nodes or receipts.
         excluded = {O + 'taskRecord', O + 'taskRecordHash', O + 'updatedAt'}
         def state_of(g, task):
-            return {triple for triple in g.triples
-                    if triple[0] == task and triple[1] not in excluded}
+            return {triple for triple in g.about(task) if triple[1] not in excluded}
         related = {node} | set(updated.values(node, O + 'supports'))
         related |= set(updated.values(node, O + 'affects'))
         related |= set(updated.values(node, O + 'assesses'))
@@ -623,8 +693,7 @@ def update_file(path, record, expected, ontology):
         for event in updated.typed('Event'):
             if (re.fullmatch(r'.*/event-[0-9]+', event)
                     and updated.one(event, O + 'action') == 'record-upsert'
-                    and not any(resource and value == event
-                                for subject, predicate, value, resource in updated.triples)):
+                    and not any(t[3] and t[2] == event for t in updated.triples)):
                 legacy_events.add(event)
         if legacy_events:
             updated.triples = {triple for triple in updated.triples
@@ -669,10 +738,12 @@ def update_file(path, record, expected, ontology):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ontology', type=Path, default=ONTOLOGY)
+    parser.add_argument('--pretty', action='store_true', help='Indented JSON for humans (default: compact)')
     sub = parser.add_subparsers(dest='command', required=True)
     boot = sub.add_parser('bootstrap', help='Create or reuse knowledge.owl at the project root')
     boot.add_argument('--root', type=Path, default=Path.cwd())
     boot.add_argument('--project'); boot.add_argument('--title')
+    boot.add_argument('--dry-run', action='store_true', help='Show what would be created; write nothing')
     init = sub.add_parser('init'); init.add_argument('--project', required=True); init.add_argument('--title', required=True); init.add_argument('--output', type=Path, required=True); init.add_argument('--scale', choices=['small', 'medium', 'large'], default='small')
     for command in ['validate', 'context', 'record']:
         child = sub.add_parser(command); child.add_argument('--state', type=Path, required=True)
@@ -687,7 +758,7 @@ def main():
     args = parser.parse_args(); ontology = Store.read(args.ontology)
     try:
         if args.command == 'bootstrap':
-            result = bootstrap(args.root, ontology, args.project, args.title)
+            result = bootstrap(args.root, ontology, args.project, args.title, args.dry_run)
         elif args.command == 'init':
             g = initialize(args.project, args.title, args.output, ontology, scale=args.scale, create_records=True); result = snapshot(g, ontology, args.output.parent)
         elif args.command == 'record':
@@ -701,7 +772,7 @@ def main():
                     raise ValueError('Budget must be positive')
                 result = snapshot(graph, ontology, args.state.parent, args.task, args.budget,
                                   compact=args.compact)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(dumps(result, args.pretty))
     except (ValueError, OSError, TypeError, KeyError) as error:
         parser.exit(2, 'OntoLink: ' + str(error) + '\n')
 

@@ -52,7 +52,7 @@ model = task_contract.template()
 assert model['formatVersion'] == task_contract.FORMAT_VERSION == 4
 assert {k for k in model if k in task_contract.TASK_DETAILS} == task_contract.TASK_DETAILS
 assert all(model[k] == [] for k in task_contract.LIST_SECTIONS)
-for script in [core / 'scripts/test_mediator.py', core / 'scripts/test_project_intelligence.py', root / 'scripts/test_project_rules.py', core / 'scripts/test_project_setup.py']:
+for script in [core / 'scripts/test_mediator.py', core / 'scripts/test_improvements.py', core / 'scripts/test_project_intelligence.py', root / 'scripts/test_project_rules.py', core / 'scripts/test_project_setup.py']:
     subprocess.run([sys.executable, str(script)], check=True)
 subprocess.run([sys.executable, str(root / 'scripts/generate_sitemap.py'), '--check'], check=True)
 # Smoke-test the format benchmark without writing generated files to the repository.

@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/asgmodel/ontolink-skills",
-  "commit": "3231c081fd8a5e7338dbab5410619665e13ca0fc",
-  "version": "1.4.0",
+  "commit": "e3ffbb5f361013936ca21e00d8b1ee22c4fa0a1d",
+  "version": "1.5.0",
   "layout": "One ontolink-skills package containing skills/<phase-name>/, .rule/, scripts/, references/ and assets/."
 }

@@ -8,11 +8,10 @@ ranked code/file hints while preserving the original workflow contract.
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 from context_compiler import compile_context
-from mediator import ONTOLOGY, snapshot
+from mediator import ONTOLOGY, dumps, snapshot
 from project_indexer import build_index, default_index_path, load_index, update_index, write_index
 from rdf_store import Store
 from retrieval import search
@@ -73,7 +72,16 @@ def main():
     ctx.add_argument('--limit', type=int, default=10)
     ctx.add_argument('--budget', type=int, default=6000)
 
+    parser.add_argument('--pretty', action='store_true', help='Indented JSON (default: compact)')
     args = parser.parse_args()
+    try:
+        result = _run(args)
+    except (ValueError, OSError, TypeError, KeyError) as error:
+        parser.exit(2, 'OntoLink intelligence: ' + str(error) + '\n')
+    print(dumps(result, args.pretty))
+
+
+def _run(args):
     if args.command == 'index':
         result = _index(args.root, args.output, args.changed)
     elif args.command == 'search' and args.tasks_only:
@@ -102,7 +110,7 @@ def main():
             base = snapshot(graph, ontology, args.state.parent, args.task, args.budget,
                             compact=bool(args.task))
             result = compile_context(base, hits, args.budget)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return result
 
 
 if __name__ == '__main__':

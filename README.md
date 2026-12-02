@@ -1,113 +1,191 @@
 # OntoLink Skills
 
-**One coordinator, one ontology, one JSON record per task.** OntoLink tracks project work with a compact RDF/XML graph and task-focused records without recording every update as a new event.
+**One coordinator, one ontology, one JSON record per task.** OntoLink lets coding agents carry a project from discovery to monitoring across sessions. It does not reload every skill or the whole history: a small RDF/XML graph (`knowledge.owl`) holds status, phases and dependencies, and each task's details live in a single JSON file.
+
+> Version **1.5.0**. It merges the `refactor/lean-task-ontology` work with the install, update and FAQ material from `main`, and adds the fixes listed in [CHANGELOG.md](CHANGELOG.md).
+
+## What it does
+
+| Order | Skill | Required outcome |
+| --- | --- | --- |
+| — | [ontolink-skills](skills/ontolink-skills/SKILL.md) (coordinator) | Canonical state, routing, handoffs |
+| 1 | [ontolink-discovery](skills/ontolink-skills/skills/ontolink-discovery/SKILL.md) | Requirements and acceptance criteria |
+| 2 | [ontolink-architecture](skills/ontolink-skills/skills/ontolink-architecture/SKILL.md) | Reviewed architecture and contracts |
+| 3 | [ontolink-planning](skills/ontolink-skills/skills/ontolink-planning/SKILL.md) | Execution plan and dependencies |
+| 4 | [ontolink-implementation](skills/ontolink-skills/skills/ontolink-implementation/SKILL.md) | Working implementation |
+| 5 | [ontolink-verification](skills/ontolink-skills/skills/ontolink-verification/SKILL.md) | Current verification evidence |
+| 6 | [ontolink-delivery](skills/ontolink-skills/skills/ontolink-delivery/SKILL.md) | Authorized delivery and handoff |
+| 7 | [ontolink-monitoring](skills/ontolink-skills/skills/ontolink-monitoring/SKILL.md) | Observed health and follow-up work |
+
+- **Phase order is enforced.** A later phase cannot become READY or DONE while an earlier one is unfinished.
+- **DONE requires proof.** Proof means PASS evidence whose proof file and target artifact both match their recorded SHA-256, with no open blockers. Matching hashes show provenance, not correctness, so the agent still reads the proof.
+- **Changes propagate.** When an upstream artifact or requirement changes, dependent tasks reopen and dependent artifacts are marked STALE.
+- **Writes are guarded.** Every write checks the expected revision and takes a lock, so concurrent agents cannot overwrite each other.
+- **Right-sized start.** The first run looks at the source tree and creates 1 (small), 3 (medium) or 7 (large) tasks.
 
 ## Install
 
+Requires Python 3.10+ (standard library only) and Node.js 22.20+ if you use npx.
+
+**Option A: Skills CLI (npx).**
+
 ```sh
-python skills/ontolink-skills/scripts/project_setup.py --project /path/to/app
-python /path/to/app/.rule/ontolink.py start --root /path/to/app --skill-root /path/to/app/.agents/skills/ontolink-skills
+npx skills add asgmodel/ontolink-skills --skill ontolink-skills
+# then wire it into the project in place (use the folder the installer chose):
+python .claude/skills/ontolink-skills/scripts/project_setup.py --project . --skills-dir .claude/skills --dry-run
+python .claude/skills/ontolink-skills/scripts/project_setup.py --project . --skills-dir .claude/skills
 ```
 
-The first run inspects the project and suggests a footprint: **small** (1 starter task), **medium** (3), or **large** (7 phase tasks). More tasks are created only for actual work.
+**Option B: distribution checkout (copies the package into the project).**
 
-## Project state
+```sh
+git clone https://github.com/asgmodel/ontolink-skills.git /path/to/ontolink-distribution
+python /path/to/ontolink-distribution/skills/ontolink-skills/scripts/project_setup.py \
+  --project /path/to/app --skills-dir .agents/skills
+```
+
+Installing never runs project code. Setup:
+
+- copies `.rule/` (policy and adapter) into the project;
+- adds a short managed block to `AGENTS.md`, and to `GEMINI.md` / `CLAUDE.md` only if those files already exist (`--host-files none` skips all of them);
+- backs up anything it replaces under `.ontolink/archive/`, and rolls back if it fails;
+- creates or reuses `knowledge.owl`.
+
+`--dry-run` lists everything it would write and changes nothing.
+
+## Everyday use
+
+```sh
+S=.agents/skills/ontolink-skills          # or .claude/skills/ontolink-skills
+python .rule/ontolink.py start   --root . --skill-root $S --dry-run   # preview first run
+python .rule/ontolink.py start   --root . --skill-root $S
+python .rule/ontolink.py search  --root . --skill-root $S --query "SQL login"
+python .rule/ontolink.py context --root . --skill-root $S --task task-build
+python .rule/ontolink.py record  --root . --skill-root $S \
+  --json '{"id":"task-build","type":"Task","lastUpdate":"Login endpoint implemented"}' --expected-revision 3
+```
+
+- `search` returns only id/title/status/phase. `context --task` returns a compact packet: the task, direct dependencies, gates, blockers and evidence.
+- `context` without `--task` returns a compact packet for the next eligible task. Add `--full` for the task index.
+- `record` commits one change and returns a compact packet for what comes next.
+- All output is single-line JSON. Add `--pretty` when a person will read it.
+- Pass `--state path.owl` on every command if the project uses a non-default state file.
+
+### Project layout
 
 ```text
 app/
-  knowledge.owl                  # project + compact task relationships
-  .ontolink/
-    tasks/
-      task-discover.json         # one complete, current record for this task
+  knowledge.owl              # project, task summaries, unique links, task-JSON hashes
+  .rule/ONTOLOGY-FIRST.md    # policy read by agents
+  .rule/ontolink.py          # adapter (start/search/context/record/unlock)
+  .ontolink/tasks/<id>.json  # one current, complete record per task
 ```
 
-Task JSON **v4** supports an optional **deep `description`** object
-(`context`, `problem`, `objective`, `scope`, `approach`, `acceptanceCriteria`,
-`constraints`, `notes`). OWL keeps concise searchable task titles, status,
-phase, ownership, dependencies, and a SHA-256 link to JSON; it does not store
-full problem statements or implementation plans. Python reads the ontology
-for discovery, then reads the selected JSON for the detailed work context.
-Task JSON **v4** includes properties, one `relationships` map (no duplicated `dependsOn`), relevant files/proofs/evidence, revision and latest update. It supports `actors`, `artifacts`, `assessments`, `blockers`, `communication`, `contracts`, `decisions`, `evidence`, `files`, `proofs`, `recommendations`, `requirements`, `risks`, `testResults`, `warnings`, `inputs`, `outputs`, `steps`, `reports`, **`confidence` and `likelihood`**, and optional `timestamps` / `lastUpdate`. The **[fixed reference template](skills/ontolink-skills/assets/task-template.json)** includes all fields, but **runtime files omit empty sections**, and never create a duplicate evidence folder. Validated confidence represents support for a specified claim; likelihood represents an event with an explicit time horizon and is not interchangeable with confidence. `knowledge.owl` stores a routing projection and a SHA-256 reference to the task JSON. Task details are not copied into the graph. Records, proofs, archive and events folders are virtual until needed; no Python files are generated inside `.ontolink`.
+`records/`, `proofs/`, `archive/` and `events/` under `.ontolink/` appear only when real content needs them. The optional code index lives in `.ontolink/index/` and can be rebuilt.
 
-**Format choice:** RDF/OWL handles relationships and workflow routing; JSON stores one current task snapshot; Markdown documents the process. The writer uses compact typed XML nodes without redundant `rdf:datatype="...#string"`. Numeric datatypes remain explicit for SHACL correctness, and duplicate RDF task timestamps/default weights are omitted.
+### Task JSON v4
 
-**Optional records:** add `--save-record` to the installed `.rule/ontolink.py record` command only if an operation receipt is needed. It creates a brief `.ontolink/records/revision-N.json` (identity, revision and time), **not** another task copy or Event node.
+A task file contains `properties`, one `relationships` map (no duplicated `dependsOn`), and an optional deep `description` (`context`, `problem`, `objective`, `scope`, `approach`, `acceptanceCriteria`, `constraints`, `notes`).
+
+It also has optional sections: files, proofs, evidence, blockers, warnings, risks, decisions, requirements, testResults, steps, reports, communication, `confidence` and `likelihood`. Empty sections are left out.
+
+See the [record contract](skills/ontolink-skills/references/record-contract.md) and the [template](skills/ontolink-skills/assets/task-template.json).
+
+## Mediator commands
+
+`skills/ontolink-skills/scripts/mediator.py` is the engine. The adapter calls it for you.
+
+| Command | Purpose |
+| --- | --- |
+| `bootstrap [--root] [--dry-run]` | Create or validate and reuse `<root>/knowledge.owl` |
+| `init --project --title --output [--scale]` | Deliberately create a new, named state; refuses to overwrite |
+| `context --state [--task] [--compact] [--budget]` | Validated packet; the budget is a bytes/3 estimate, not billed tokens |
+| `record --state (--json \| --input) --expected-revision N` | Upsert one record under the revision guard and lock |
+| `validate --state` | Structure, provenance and workflow checks; read-only |
+
+`--ontology` and `--pretty` are global options and go before the command.
+
+## Troubleshooting
+
+| Message | What to do |
+| --- | --- |
+| `Revision conflict` | Run `context` again, reconcile, then retry with the new revision |
+| `State is locked by another OntoLink writer (pid …)` | Wait. If nothing is running, run `ontolink.py unlock`: it removes only locks whose process is dead. Use `--force` for locks whose owner cannot be verified (other host, Windows) |
+| `Record COMMITTED … refresh failed` | The write succeeded. Run `context`; do not resubmit |
+| `Task JSON missing or changed` | Someone edited `.ontolink/tasks/*.json` by hand. Restore it from git; never delete state |
+| `Earlier phase is incomplete` | Finish the earlier phase's task first; this guard is intended |
+
+## Update without losing data
+
+- **npx installs:** `npx skills update ontolink-skills --project`, then rerun `project_setup.py` with the same `--skills-dir`.
+- **Copied installs:** `git -C /path/to/ontolink-distribution pull --ff-only`, then rerun `project_setup.py`.
+
+Setup validates the existing graph with the incoming mediator before replacing anything. It also checks that the graph bytes did not change, and keeps backups. Older graphs (v2/v3 task JSON, legacy Event nodes) stay readable and are migrated as tasks change.
+
+## Performance and tokens
+
+Measured on this release in a 40-file sample project:
+
+| | `main` 1.3.0 | lean branch 1.4.0 | **1.5.0** |
+| --- | ---: | ---: | ---: |
+| Instructions an agent loads (coordinator + policy + one phase) | 18.5 KB | 7.4 KB | **7.0 KB** |
+| `context` packet | 2.6 KB | 2.1 KB | **0.7 KB** |
+| `validate` + `context` with 900 tasks | — | ~24 s | **0.03 s** |
+
+Byte counts are not provider token counts, so measure your own usage before quoting savings. The lean branch includes a reproducible [storage-format benchmark](scripts/benchmark_storage_formats.py) (RDF vs JSON vs Markdown):
 
 ```sh
-python /path/to/skill/scripts/mediator.py context --state /path/to/app/knowledge.owl --task task-discover
-python /path/to/skill/scripts/mediator.py record --state /path/to/app/knowledge.owl --json '{"id":"task-discover","type":"Task","lastUpdate":"Reviewed source files"}' --expected-revision 0
-python /path/to/skill/scripts/mediator.py validate --state /path/to/app/knowledge.owl
+python scripts/benchmark_storage_formats.py --out /tmp/ontolink-benchmark --repeats 100
 ```
 
-A task may be completed only with verified current artifact/proof hashes. Dependencies remain directed and unique, and revision checks prevent conflicting writes. Older graphs without task JSON remain readable and are migrated as tasks change.
+## FAQ
 
-The seven phase procedures stay installed for on-demand routing. Read [the coordinator](skills/ontolink-skills/SKILL.md) for operational instructions, [task record contract](skills/ontolink-skills/references/record-contract.md) for fields, and [project rules](skills/ontolink-skills/.rule/ONTOLOGY-FIRST.md) for integration.
+**Does the ontology stop hallucinations or prove the product works?** No. It checks structure, provenance and workflow gates. Agents must still read source, run tests and check acceptance criteria.
 
-Tests: `python scripts/check.py` (requires `requirements-dev.txt`). This repository does **not** include generated `.ontolink` directories or project-specific task JSON.
+**Is OWL cheaper than Markdown?** Not by itself. The savings come from selective retrieval: one task at a time, compact output. In the bundled benchmark, Markdown was the smallest format.
 
-## Reproducible RDF / JSON / Markdown benchmark
+**Can I delete `.ontolink`?** No. `tasks/` is canonical. Only `index/` (and archives you no longer need) can be removed.
 
-Four **synthetic**, equivalent task sets test account signup (8 tasks), SQL login
-(40), WhatsApp sending (200), and Azure deployment (900). In each format the
-benchmark reads and parses the data, retrieves the selected task and direct
-dependencies, decides its READY/BLOCKED status, writes an actual work-order
-artifact, and verifies that artifact's SHA-256. It does not deploy, modify
-application source, or call a language model.
+**Does monitoring run in the background?** No. Checks run when a command runs, and background monitoring needs separate automation.
 
-Run from the distribution checkout (Python standard library only):
+**Is it a full OWL reasoner?** No. It is a constrained, named-node RDF/XML store, and unsupported constructs fail explicitly.
 
-    python scripts/benchmark_storage_formats.py --out /tmp/ontolink-benchmark --repeats 100 --price-per-million 0.75
-
-Local example (median from 100 repetitions; estimated tokens are UTF-8 bytes / 3,
-the existing OntoLink context proxy, NOT actual billed token counts):
-
-| Target | Task count | Full JSON est. tokens | Focused JSON est. tokens | Saving | Read/focus p50 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Signup | 8 | 985 | 265 | 73.1% | ~0.10 ms |
-| SQL login | 40 | 4,851 | 411 | 91.5% | ~0.11 ms |
-| WhatsApp | 200 | 24,076 | 676 | 97.2% | ~0.38 ms |
-| Azure | 900 | 108,134 | 1,094 | 99.0% | ~1.54 ms |
-
-At $0.75 per 1M input tokens ([GPT-5.4 mini price](https://developers.openai.com/api/docs/models/gpt-5.4-mini)),
-1,000 hypothetical calls in the 900-task JSON case would cost approximately
-**$81.10 full** versus **$0.82 focused** in **input tokens only**. This excludes
-output, caching, API calls and tools. Actual tokenization and pricing may differ.
-
-All 12 format/case checks recovered the correct task, immediate dependencies and
-readiness decision; this is **deterministic fixture fidelity**, not measured LLM
-hallucination. The writing step is measured separately from read/focus time.
-There is no real LLM response-time measurement or actual code/deployment task
-benchmark here.
-
-Structured Markdown was smallest in this sample, JSON generally parsed faster,
-and RDF/XML retained explicit semantic relations but used more bytes. **Focused
-retrieval matters more than changing extensions.** Preferred architecture:
-compact OWL for relations, one JSON for each active task, optional records on
-request, and Markdown for explanatory documentation. Output CSV/JSON files go
-to the chosen benchmark output path, never automatically to the skills repository
-or the project's .ontolink directory.
-
-## Find a task without spending tokens on the whole graph
-
-From an installed project, use the task-only search, then expand exactly one result:
+## Development
 
 ```sh
-python .rule/ontolink.py search --root . --skill-root .agents/skills/ontolink-skills --query "SQL login" --limit 5
-python .rule/ontolink.py context --root . --skill-root .agents/skills/ontolink-skills --task task-build
+python -m pip install -r requirements-dev.txt   # rdflib + pyshacl for the SHACL check
+python scripts/check.py                         # metadata, SHACL, all regression suites, sitemap
 ```
 
-Search returns a short `query/tasks` response with **id, title, status, phase** only.
-The search reads the canonical graph and does not load the optional source-code
-index or return unrelated graph entities. A focused context still validates
-evidence and dependencies, retains blockers, warnings and uncertainty, but avoids
-repeating RDF hashes, project membership, empty arrays and unrelated task-index
-entries. The regular `context` command is unchanged for callers that need its
-full output. The project adapter now validates only once per context call.
+The repository itself contains no generated `.ontolink` directories or project task JSON.
 
-**Never create `.ontolink/evidence/`.** The task's single JSON stores evidence
-and proof references, while actual logs remain at their original file paths.
-`.ontolink/records/` is still created only if `record --save-record` was
-explicitly requested.
+---
 
-Regression checks run with `python scripts/check.py`. The byte/3 token
-estimates represent output size, **not observed tokenizer usage or hallucination**.
+## بالعربية (ملخص سريع)
+
+OntoLink يدير المشروع عبر سبع مراحل متتالية: الاستكشاف، المعمارية، التخطيط، التنفيذ، التحقق، التسليم، المراقبة.
+
+- **التخزين:** حالة المشروع في ملف واحد هو `knowledge.owl`، وتفاصيل كل مهمة في ملف JSON واحد خاص بها.
+- **إغلاق المهام:** لا تُغلق مهمة إلا بدليل نجاح مطابق للبصمة.
+- **الحماية من التعارض:** كل كتابة محمية برقم مراجعة وقفل.
+
+**التثبيت:**
+
+```sh
+npx skills add asgmodel/ontolink-skills --skill ontolink-skills
+python .claude/skills/ontolink-skills/scripts/project_setup.py --project . --skills-dir .claude/skills --dry-run
+python .claude/skills/ontolink-skills/scripts/project_setup.py --project . --skills-dir .claude/skills
+```
+
+**الاستخدام اليومي:** أولاً `start` (مع `--dry-run` لمعاينة الملفات قبل إنشائها). ثم `search` للبحث عن مهمة، فـ`context --task` لسياق مختصر، ثم `record` لتسجيل التغيير.
+
+**عند ظهور رسالة «State is locked» بعد تعطل:** نفّذ `unlock`. هذا الأمر لا يحذف قفلاً تملكه عملية ما زالت تعمل.
+
+**الجديد في 1.5.0:**
+
+- السرعة: كل أمر صار يستغرق أجزاء من الثانية بدل ~24 ثانية مع 900 مهمة.
+- حزمة السياق أصغر بنحو 73% مقارنة بـ main.
+- معاينة قبل إنشاء أي ملف.
+- إمكانية عدم تعديل `AGENTS.md`/`CLAUDE.md`.
+- دعم التثبيت عبر npx دون نسخة مكررة.
+- رسائل أخطاء واضحة بدل Traceback.

@@ -21,6 +21,8 @@ EXCLUDED_DIRS = {
     '.git', '.idea', '.vscode', '.dart_tool', '.ontolink', 'node_modules',
     'build', 'dist', 'coverage', '__pycache__', '.venv', 'venv', 'Pods',
     'DerivedData',
+    # Installed agent skills and rules are tooling, not the application's code.
+    '.agents', '.claude', '.codex', '.gemini', '.cursor', '.windsurf', '.rule',
 }
 LANGUAGE = {
     '.py': 'python', '.dart': 'dart', '.js': 'javascript', '.jsx': 'javascript',
