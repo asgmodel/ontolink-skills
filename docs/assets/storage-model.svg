@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title description">
+<title id="title">OntoLink storage model and work loop</title>
+<desc id="description">knowledge.owl stores short task summaries, status, phase, unique dependencies and a SHA-256 link to each task JSON file. Each task JSON in .ontolink/tasks holds the deep description, latest update and references to files and proofs. Agents search the graph, focus on one task, do the work, and record one change under a revision guard.</desc>
+<defs>
+<marker id="a" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L9 4.5L0 9Z" fill="#64748b"/></marker>
+<marker id="g" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L9 4.5L0 9Z" fill="#0f766e"/></marker>
+</defs>
+<rect width="1200" height="760" rx="24" fill="#f6f8fc"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="40" y="48" font-size="16" fill="#2563eb" font-weight="700" letter-spacing="2">ONTOLINK 1.5 / STORAGE MODEL</text>
+<text x="40" y="88" font-size="34" fill="#0f172a" font-weight="700">Graph for routing, JSON for detail</text>
+<text x="40" y="116" font-size="19" fill="#64748b">The agent reads one task at a time, never the whole project.</text>
+
+<!-- Graph panel -->
+<rect x="40" y="150" width="540" height="350" rx="16" fill="#eaf7f3" stroke="#b4dfd2"/>
+<text x="64" y="181" font-size="16" fill="#0f766e" font-weight="700">knowledge.owl · CANONICAL GRAPH</text>
+<text x="64" y="208" font-size="17" fill="#334155">Short labels, status, phase, unique links, hashes</text>
+<rect x="225" y="232" width="170" height="46" rx="10" fill="#134e4a"/>
+<text x="310" y="261" font-size="17" fill="#ffffff" font-weight="700" text-anchor="middle">Project</text>
+<rect x="70" y="330" width="140" height="64" rx="10" fill="#ffffff" stroke="#b4dfd2"/>
+<text x="140" y="356" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">task-discover</text>
+<text x="140" y="379" font-size="14" fill="#0f766e" font-weight="700" text-anchor="middle">DONE</text>
+<rect x="240" y="330" width="140" height="64" rx="10" fill="#ffffff" stroke="#b4dfd2"/>
+<text x="310" y="356" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">task-build</text>
+<text x="310" y="379" font-size="14" fill="#2563eb" font-weight="700" text-anchor="middle">READY</text>
+<rect x="410" y="330" width="140" height="64" rx="10" fill="#ffffff" stroke="#b4dfd2"/>
+<text x="480" y="356" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">task-verify</text>
+<text x="480" y="379" font-size="14" fill="#64748b" font-weight="700" text-anchor="middle">TODO</text>
+<path d="M290 278 V304 H140 V330" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M310 278 V330" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M330 278 V304 H480 V330" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M240 375 H210" fill="none" stroke="#0f766e" stroke-width="2.2" marker-end="url(#g)"/>
+<path d="M410 375 H380" fill="none" stroke="#0f766e" stroke-width="2.2" marker-end="url(#g)"/>
+<text x="225" y="418" font-size="14" fill="#0f766e" text-anchor="middle">dependsOn</text>
+<text x="395" y="418" font-size="14" fill="#0f766e" text-anchor="middle">dependsOn</text>
+<text x="64" y="456" font-size="16" fill="#334155">Each task also stores <tspan font-weight="700">taskRecord</tspan> + <tspan font-weight="700">taskRecordHash</tspan></text>
+<text x="64" y="480" font-size="16" fill="#334155">(SHA-256), so an edited JSON file is detected.</text>
+
+<!-- link -->
+<path d="M580 362 H640" fill="none" stroke="#0f766e" stroke-width="2.6" marker-end="url(#g)"/>
+<text x="610" y="350" font-size="13" fill="#0f766e" font-weight="700" text-anchor="middle">SHA-256</text>
+
+<!-- JSON panel -->
+<rect x="640" y="150" width="520" height="350" rx="16" fill="#ffffff" stroke="#dce3ef"/>
+<text x="664" y="181" font-size="16" fill="#4f46e5" font-weight="700">.ontolink/tasks/task-build.json · v4</text>
+<text x="664" y="208" font-size="17" fill="#334155">One current record per task; empty sections omitted</text>
+<rect x="664" y="226" width="472" height="250" rx="10" fill="#0f172a"/>
+<g font-family="Menlo, Consolas, monospace" font-size="15">
+<text x="684" y="256" fill="#94a3b8">{</text>
+<text x="700" y="280" fill="#a5b4fc">"id"<tspan fill="#e2e8f0">: </tspan><tspan fill="#86efac">"task-build"</tspan><tspan fill="#e2e8f0">,</tspan></text>
+<text x="700" y="304" fill="#a5b4fc">"relationships"<tspan fill="#e2e8f0">: {</tspan><tspan fill="#a5b4fc">"dependsOn"</tspan><tspan fill="#e2e8f0">: [...]},</tspan></text>
+<text x="700" y="328" fill="#a5b4fc">"description"<tspan fill="#e2e8f0">: {</tspan></text>
+<text x="720" y="352" fill="#fcd34d">problem · objective · scope ·</text>
+<text x="720" y="376" fill="#fcd34d">approach · acceptanceCriteria</text>
+<text x="700" y="400" fill="#e2e8f0">},</text>
+<text x="700" y="424" fill="#a5b4fc">"files" "proofs" "blockers" "confidence"<tspan fill="#e2e8f0"> …</tspan></text>
+<text x="700" y="448" fill="#a5b4fc">"lastUpdate"<tspan fill="#e2e8f0">: </tspan><tspan fill="#86efac">"Login endpoint implemented"</tspan></text>
+<text x="684" y="468" fill="#94a3b8">}</text>
+</g>
+
+<!-- Loop -->
+<rect x="40" y="530" width="1120" height="190" rx="16" fill="#ffffff" stroke="#dce3ef"/>
+<text x="64" y="564" font-size="15" fill="#64748b" font-weight="700" letter-spacing="1">AGENT WORK LOOP</text>
+<rect x="64" y="586" width="230" height="96" rx="12" fill="#f1f5ff" stroke="#dce3ef"/>
+<text x="84" y="616" font-size="14" fill="#6366f1" font-weight="700">01 SEARCH</text>
+<text x="84" y="642" font-size="18" fill="#0f172a" font-weight="700">search --query</text>
+<text x="84" y="666" font-size="15" fill="#475569">id · title · status · phase</text>
+<rect x="336" y="586" width="230" height="96" rx="12" fill="#f1f5ff" stroke="#dce3ef"/>
+<text x="356" y="616" font-size="14" fill="#6366f1" font-weight="700">02 FOCUS</text>
+<text x="356" y="642" font-size="18" fill="#0f172a" font-weight="700">context --task</text>
+<text x="356" y="666" font-size="15" fill="#475569">compact packet ≈ 0.7 KB</text>
+<rect x="608" y="586" width="230" height="96" rx="12" fill="#f1f5ff" stroke="#dce3ef"/>
+<text x="628" y="616" font-size="14" fill="#6366f1" font-weight="700">03 WORK</text>
+<text x="628" y="642" font-size="18" fill="#0f172a" font-weight="700">real code + checks</text>
+<text x="628" y="666" font-size="15" fill="#475569">phase skill from packet</text>
+<rect x="880" y="586" width="256" height="96" rx="12" fill="#eaf7f3" stroke="#b4dfd2"/>
+<text x="900" y="616" font-size="14" fill="#0f766e" font-weight="700">04 RECORD</text>
+<text x="900" y="642" font-size="18" fill="#0f172a" font-weight="700">record --expected-revision</text>
+<text x="900" y="666" font-size="15" fill="#475569">lock · gates · next packet</text>
+<path d="M294 634 H336" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#a)"/>
+<path d="M566 634 H608" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#a)"/>
+<path d="M838 634 H880" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#a)"/>
+<path d="M1008 682 V702 H451 V682" fill="none" stroke="#0f766e" stroke-width="2.2" marker-end="url(#g)"/>
+<text x="730" y="698" font-size="14" fill="#0f766e" font-weight="700" text-anchor="middle">next eligible task</text>
+</g>
+</svg>
